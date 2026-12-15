@@ -30,13 +30,16 @@ the <- new.env(parent = emptyenv())
 #' @examplesIf rok_available()
 #' rok_binary()
 rok_binary <- function() {
-  if (!is.null(the$binary) && file.exists(the$binary)) {
-    return(the$binary)
-  }
   candidates <- c(getOption("rok.binary", ""), Sys.getenv("ROK_BINARY"), binary_path())
-  candidates <- candidates[nzchar(candidates) & file.exists(candidates)]
-  # Searching PATH runs `which`, which is slow: only when nothing else is found.
-  if (!length(candidates) && nzchar(on_path <- Sys.which("rok"))) candidates <- on_path
+  candidates <- candidates[nzchar(candidates) & file.exists(candidates) & !dir.exists(candidates)]
+  # Searching PATH runs `which`, which is slow: only when nothing else is found, and the
+  # answer is kept while that file exists.
+  if (!length(candidates)) {
+    if (is.null(the$on_path) || !file.exists(the$on_path)) {
+      the$on_path <- unname(Sys.which("rok"))
+    }
+    if (nzchar(the$on_path)) candidates <- the$on_path
+  }
   if (!length(candidates)) {
     stop(
       "The rok binary is not installed.\n",
@@ -45,6 +48,7 @@ rok_binary <- function() {
     )
   }
   bin <- normalizePath(candidates[[1L]])
+  if (identical(bin, the$binary)) return(bin)
   check_version(bin)
   the$binary <- bin
   bin
@@ -82,7 +86,7 @@ check_version <- function(bin) {
       call. = FALSE
     )
   }
-  if (!identical(found, wanted)) {
+  if (!same_version(found, wanted)) {
     # A newer binary (after `rok self update`) asks for a newer package, not an older binary.
     fix <- if (utils::compareVersion(found, wanted) > 0) {
       paste0("\u2139 Update the rok package to ", found, ", or run `rok::setup()` to go back to rok ", wanted, ".")
@@ -96,6 +100,55 @@ check_version <- function(bin) {
   invisible(TRUE)
 }
 
+# Whether two versions are the same. The binary writes a development version such as
+# 0.2.0.9000 as 0.2.0-9000 (Cargo's form); R takes `-` and `.` alike.
+same_version <- function(a, b) {
+  utils::compareVersion(a, b) == 0
+}
+
+# Quotes command-line arguments safely on both POSIX shells and Windows CreateProcess
+# (where shQuote() mishandles trailing backslashes such as `C:\foo\`).
+quote_args <- function(args) {
+  if (.Platform$OS.type != "windows") return(shQuote(args))
+  vapply(args, function(a) {
+    if (!nzchar(a)) return('""')
+    a <- gsub('(\\\\*)"', '\\1\\1\\\\"', a)
+    a <- gsub('(\\\\+)$', '\\1\\1', a)
+    paste0('"', a, '"')
+  }, character(1L), USE.NAMES = FALSE)
+}
+
+strip_ansi <- function(x) {
+  gsub("\033\\[[0-9;]*m", "", x)
+}
+
+supports_color <- function() {
+  if (nzchar(Sys.getenv("NO_COLOR"))) return(FALSE)
+  if (nzchar(Sys.getenv("POSITRON")) || nzchar(Sys.getenv("RSTUDIO"))) return(TRUE)
+  if (.Platform$OS.type == "windows" && identical(.Platform$GUI, "Rgui")) return(FALSE)
+  isatty(stderr())
+}
+
+call_once <- function(bin, args) {
+  out <- tempfile("rok-")
+  on.exit(unlink(out), add = TRUE)
+  the$last_error <- NULL
+  status <- if (interactive()) {
+    run_watched(bin, args, out)
+  } else {
+    # system2() quotes the command but passes the arguments as they are.
+    system2(bin, quote_args(args), stdout = out, stderr = "")
+  }
+  status <- as.integer(status)
+  result <- if (status %in% c(0L, 2L) && file.exists(out)) {
+    text <- readLines(out, warn = FALSE, encoding = "UTF-8")
+    if (length(text)) parse_json(paste(text, collapse = "\n")) else NULL
+  } else {
+    NULL
+  }
+  list(status = status, result = result)
+}
+
 # Runs the binary with `args` and `--json`. Messages for people go to the console (stderr);
 # the JSON result on stdout is parsed and returned. When the binary needs an answer (exit
 # status 2 with a `needs` object), the question is asked here and the command runs again with
@@ -103,27 +156,24 @@ check_version <- function(bin) {
 # progress can be drawn (see run_watched()).
 rok_call <- function(args) {
   bin <- rok_binary()
-  answers <- character()
+  # With rok.yes, the binary answers yes itself (on a terminal, it would ask there).
+  answers <- yes_arg()
   repeat {
-    out <- tempfile("rok-")
-    status <- if (interactive()) {
-      run_watched(bin, c(args, "--json", answers), out)
-    } else {
-      # system2() quotes the command but passes the arguments to the shell as they are: quote
-      # them (`< 0.13`, paths with spaces).
-      system2(bin, shQuote(c(args, "--json", answers)), stdout = out, stderr = "")
-    }
-    text <- if (file.exists(out)) readLines(out, warn = FALSE, encoding = "UTF-8") else character()
-    unlink(out)
-    result <- if (length(text)) parse_json(paste(text, collapse = "\n")) else NULL
-    if (identical(as.integer(status), 2L) && !is.null(result$needs)) {
-      answers <- c(answers, ask(result$needs))
+    res <- call_once(bin, c(args, "--json", answers))
+    if (identical(res$status, 2L) && !is.null(res$result$needs)) {
+      answers <- c(answers, ask(res$result$needs))
       next
     }
-    if (!identical(as.integer(status), 0L)) {
-      stop("rok could not complete the command (see the messages above).", call. = FALSE)
+    if (!identical(res$status, 0L)) {
+      err <- the$last_error
+      msg <- if (!is.null(err) && nzchar(err)) {
+        err
+      } else {
+        "rok could not complete the command (see the messages above)."
+      }
+      stop(msg, call. = FALSE)
     }
-    return(result)
+    return(res$result)
   }
 }
 
@@ -133,7 +183,9 @@ rok_call <- function(args) {
 # Windows, R shows a program's output only line by line. And on Windows, R cannot read a file
 # that system2() redirects output to until the program exits, so the binary writes the events
 # file itself.) Returns the exit status. If R is interrupted, the binary is stopped too.
-run_watched <- function(bin, args, out) {
+# `start_limit` is how many seconds to wait for the binary to start (to report its process
+# id): a virus scanner can hold a new program back for a while.
+run_watched <- function(bin, args, out, start_limit = 120) {
   events <- tempfile("rok-")
   err <- tempfile("rok-")
   file.create(events)
@@ -142,13 +194,25 @@ run_watched <- function(bin, args, out) {
   status <- NA_integer_
   ended <- FALSE
   shown <- 0L
+  # An error (the `\u2716` line and the indented lines under it) is held back: when the command
+  # fails with it, rok_call() raises it as R's error, so it is not shown twice.
+  held <- character()
+  show_held <- function() {
+    for (l in held) message(l)
+    held <<- character()
+    the$last_error <- NULL
+  }
+  old_color <- Sys.getenv("ROK_COLOR", unset = NA_character_)
+  if (supports_color()) Sys.setenv(ROK_COLOR = "1") else Sys.unsetenv("ROK_COLOR")
   on.exit({
+    if (is.na(old_color)) Sys.unsetenv("ROK_COLOR") else Sys.setenv(ROK_COLOR = old_color)
     if (shown > 0L) message("\r", strrep(" ", shown), "\r", appendLF = FALSE)
+    if (length(held)) show_held()
     if (!ended && !is.na(pid)) tools::pskill(pid)
     if (!is.null(con)) close(con)
     unlink(c(events, err))
   })
-  system2(bin, shQuote(c(args, "--events", events)), stdout = out, stderr = err, wait = FALSE)
+  system2(bin, quote_args(c(args, "--events", events)), stdout = out, stderr = err, wait = FALSE)
   con <- file(events, open = "r", blocking = FALSE, encoding = "UTF-8")
   started <- checked <- Sys.time()
   repeat {
@@ -159,6 +223,20 @@ run_watched <- function(bin, args, out) {
           message("\r", strrep(" ", shown), "\r", appendLF = FALSE)
           shown <- 0L
         }
+        plain <- strip_ansi(line)
+        if (startsWith(plain, "\u2716 ")) {
+          show_held()
+          held <- line
+          the$last_error <- sub("^\u2716 ", "", plain)
+          next
+        }
+        if (length(held) && startsWith(plain, "  ")) {
+          held <- c(held, line)
+          the$last_error <- paste0(the$last_error, "\n", sub("^  ", "", plain))
+          next
+        }
+        # Output after an error: the command went on, so the error was not the last word.
+        show_held()
         message(line)
         next
       }
@@ -170,9 +248,10 @@ run_watched <- function(bin, args, out) {
         status <- as.integer(value)
       } else if (kind == "progress") {
         # An empty line clears the progress.
-        message("\r", value, strrep(" ", max(0L, shown - nchar(value))),
+        w <- nchar(value, type = "width")
+        message("\r", value, strrep(" ", max(0L, shown - w)),
           if (!nzchar(value)) "\r", appendLF = FALSE)
-        shown <- nchar(value)
+        shown <- w
       }
     }
     if (!is.na(status)) break
@@ -184,9 +263,23 @@ run_watched <- function(bin, args, out) {
       break
     }
     if (!length(lines)) {
-      if (is.na(pid) && difftime(Sys.time(), started, units = "secs") > 10) {
-        ended <- TRUE
-        next
+      if (is.na(pid)) {
+        # Not started yet. A message on stderr means it never will (the shell could not run
+        # it); otherwise it is still starting. Giving up does not stop it (its process id is
+        # not known), so say that it may still run.
+        if (length(readable_lines(err))) {
+          ended <- TRUE
+          next
+        }
+        if (difftime(Sys.time(), started, units = "secs") > start_limit) {
+          message(
+            "! rok did not start within ", start_limit, " seconds. It may still start and ",
+            "carry out the command.\n",
+            "\u2139 Wait a moment before running the command again."
+          )
+          ended <- TRUE
+          next
+        }
       }
       if (!is.na(pid) && difftime(Sys.time(), checked, units = "secs") > 1) {
         checked <- Sys.time()
@@ -198,6 +291,8 @@ run_watched <- function(bin, args, out) {
     }
   }
   ended <- TRUE
+  # A failure is raised by rok_call() with the error held back (in the$last_error).
+  if (status %in% c(0L, 2L)) show_held() else held <- character()
   # The binary reported its exit status just before exiting; on Windows, its output can be
   # read only once it has.
   for (i in 1:250) {
@@ -225,7 +320,7 @@ readable_lines <- function(path) {
 process_alive <- function(pid) {
   if (.Platform$OS.type == "windows") {
     out <- suppressWarnings(system2("tasklist",
-      c("/FI", shQuote(paste("PID eq", pid)), "/NH", "/FO", "CSV"),
+      c("/FI", quote_args(paste("PID eq", pid)), "/NH", "/FO", "CSV"),
       stdout = TRUE, stderr = FALSE
     ))
     # tasklist answers in the system's code page: compare bytes (the pid is ASCII).
@@ -267,6 +362,11 @@ ask <- function(needs) {
 # starts R that way on Windows, and the dialog opens behind its window: R seems to hang.
 ask_yes_no <- function(question, default = TRUE) {
   utils::askYesNo(question, default = default, prompts = c("Yes", "No", "Cancel"))
+}
+
+# `--yes` when `options(rok.yes = TRUE)` answers every question, or nothing.
+yes_arg <- function() {
+  if (isTRUE(getOption("rok.yes"))) "--yes" else character()
 }
 
 # Arguments for an optional value: `--flag value`, or nothing.
